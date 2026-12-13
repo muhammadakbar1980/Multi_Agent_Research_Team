@@ -25,8 +25,10 @@ from research_components import AGENT_PIPELINE, build_research_crew
 # SETTINGS - change models here if needed
 # =====================================================
 
-FAST_MODEL = "groq/openai/gpt-oss-20b"    # planning, web, academic, data
-SMART_MODEL = "groq/openai/gpt-oss-120b"  # critical review, final report
+# Groq model names (exactly as shown on console.groq.com/docs/models)
+FAST_MODEL = "openai/gpt-oss-20b"    # planning, web, academic, data
+SMART_MODEL = "openai/gpt-oss-120b"  # critical review, final report
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 MAX_REQUESTS_PER_MINUTE = 20              # protects against Groq rate limits
 
 EXAMPLE_TOPICS = [
@@ -180,6 +182,19 @@ def friendly_error(error):
     return "The research process encountered an unexpected error."
 
 
+def make_llm(model, api_key, timeout=180):
+    """Connect to Groq through CrewAI's built-in OpenAI-compatible client.
+    This does not need the LiteLLM package."""
+    return LLM(
+        model=model,
+        provider="openai",
+        base_url=GROQ_BASE_URL,
+        api_key=api_key,
+        temperature=0.3,
+        timeout=timeout,
+    )
+
+
 def run_research(inputs, groq_key, cards_placeholder, timer_placeholder):
     """Run the crew in a background thread and update the agent cards live."""
     shared = {"done_roles": [], "outputs": [], "result": None, "error": None}
@@ -189,8 +204,8 @@ def run_research(inputs, groq_key, cards_placeholder, timer_placeholder):
         shared["done_roles"].append(role)
         shared["outputs"].append({"role": role, "text": getattr(task_output, "raw", str(task_output))})
 
-    fast_llm = LLM(model=FAST_MODEL, api_key=groq_key, timeout=180, temperature=0.3)
-    smart_llm = LLM(model=SMART_MODEL, api_key=groq_key, timeout=240, temperature=0.3)
+    fast_llm = make_llm(FAST_MODEL, groq_key, timeout=180)
+    smart_llm = make_llm(SMART_MODEL, groq_key, timeout=240)
     crew = build_research_crew(fast_llm, smart_llm,
                                task_callback=on_task_done,
                                max_rpm=MAX_REQUESTS_PER_MINUTE)
