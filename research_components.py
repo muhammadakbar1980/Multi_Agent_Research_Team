@@ -1,30 +1,62 @@
-import os
-import requests
-import statistics
+"""
+AI Research Team - tools, agents, tasks and crew.
 
-from typing import Type
+Six CrewAI agents plan, research, analyse, review and write a report.
+The Web and Academic researchers run in parallel to save time.
+"""
+
+import os
+import statistics
+from typing import Callable, Optional, Type
+
+import requests
 from pydantic import BaseModel, Field
-from crewai import Agent, Task, Crew, Process
+from crewai import Agent, Crew, Process, Task
 from crewai.tools import BaseTool
 
+
 # =====================================================
-# 1. WEB SEARCH TOOL
+# AGENT PIPELINE (used by the app to show live progress)
+# "role" must match the Agent role below exactly.
+# "after" lists the agents that must finish first.
+# =====================================================
+
+AGENT_PIPELINE = [
+    {"key": "director", "icon": "🧭", "name": "Research Director",
+     "role": "Research Director", "after": []},
+    {"key": "web", "icon": "🌐", "name": "Web Researcher",
+     "role": "Web Research Specialist", "after": ["director"]},
+    {"key": "academic", "icon": "🎓", "name": "Academic Researcher",
+     "role": "Academic Research Specialist", "after": ["director"]},
+    {"key": "data", "icon": "📊", "name": "Data Analyst",
+     "role": "Data and Economic Analyst", "after": ["web", "academic"]},
+    {"key": "reviewer", "icon": "🔍", "name": "Critical Reviewer",
+     "role": "Critical Research Reviewer", "after": ["web", "academic", "data"]},
+    {"key": "writer", "icon": "✍️", "name": "Report Writer",
+     "role": "Professional Research Report Writer", "after": ["reviewer"]},
+]
+
+
+# =====================================================
+# 1. WEB SEARCH TOOL (Tavily)
 # =====================================================
 
 class WebSearchInput(BaseModel):
-    query: str = Field(description="Topic to search on the internet")
+    query: str = Field(..., description="The topic or question to search on the web.")
 
 
 class WebSearchTool(BaseTool):
     name: str = "Web Research Search"
-    description: str = "Searches the internet for research information."
+    description: str = (
+        "Searches the internet for relevant information, reports, statistics, "
+        "policy documents and reliable web sources. Returns titles, URLs and content."
+    )
     args_schema: Type[BaseModel] = WebSearchInput
 
     def _run(self, query: str) -> str:
         api_key = os.getenv("TAVILY_API_KEY")
-
         if not api_key:
-            return "TAVILY_API_KEY is missing."
+            return "Error: TAVILY_API_KEY is not configured."
 
         try:
             response = requests.post(
@@ -33,41 +65,46 @@ class WebSearchTool(BaseTool):
                     "api_key": api_key,
                     "query": query,
                     "search_depth": "advanced",
-                    "max_results": 6
+                    "max_results": 6,
+                    "include_answer": True,
                 },
-                timeout=45
+                timeout=45,
             )
             response.raise_for_status()
             data = response.json()
 
-            results = []
+            output = []
             if data.get("answer"):
-                results.append("Summary: " + data["answer"])
+                output.append("SEARCH SUMMARY:\n" + data["answer"])
 
             for item in data.get("results", []):
-                results.append(
-                    f"Title: {item.get('title')}\n"
-                    f"URL: {item.get('url')}\n"
-                    f"Content: {item.get('content')}"
+                content = (item.get("content") or "")[:1200]
+                output.append(
+                    f"Title: {item.get('title', 'N/A')}\n"
+                    f"URL: {item.get('url', 'N/A')}\n"
+                    f"Content: {content}"
                 )
 
-            return "\n\n".join(results) or "No results found."
+            return "\n\n".join(output) or "No useful web results found."
 
-        except Exception as error:
+        except requests.RequestException as error:
             return f"Web search error: {error}"
 
 
 # =====================================================
-# 2. ACADEMIC SEARCH TOOL
+# 2. ACADEMIC SEARCH TOOL (Crossref)
 # =====================================================
 
 class AcademicSearchInput(BaseModel):
-    query: str = Field(description="Academic research topic")
+    query: str = Field(..., description="Academic research topic or keywords.")
 
 
 class AcademicSearchTool(BaseTool):
     name: str = "Academic Research Search"
-    description: str = "Searches Crossref for academic publications."
+    description: str = (
+        "Searches Crossref for academic publications, journal articles, "
+        "authors, publication years and DOI links."
+    )
     args_schema: Type[BaseModel] = AcademicSearchInput
 
     def _run(self, query: str) -> str:
@@ -76,35 +113,33 @@ class AcademicSearchTool(BaseTool):
                 "https://api.crossref.org/works",
                 params={
                     "query": query,
-                    "rows": 8
+                    "rows": 8,
+                    "select": "title,author,published,container-title,DOI,URL,type",
                 },
-                timeout=45
+                timeout=45,
             )
             response.raise_for_status()
+            items = response.json().get("message", {}).get("items", [])
 
-            items = response.json()["message"]["items"]
             results = []
-
             for item in items:
-                title = (item.get("title") or ["Unknown"])[0]
-                journal = (item.get("container-title") or ["Unknown"])[0]
-                authors = [
-                    " ".join(filter(None, [
-                        author.get("given", ""),
-                        author.get("family", "")
-                    ]))
-                    for author in item.get("author", [])[:5]
-                ]
+                title = (item.get("title") or ["Unknown title"])[0]
+                journal = (item.get("container-title") or ["Unknown journal"])[0]
 
-                date_parts = item.get(
-                    "published", {}
-                ).get("date-parts", [[]])[0]
+                authors = []
+                for author in item.get("author", [])[:5]:
+                    name = " ".join(
+                        p for p in [author.get("given", ""), author.get("family", "")] if p
+                    )
+                    if name:
+                        authors.append(name)
 
+                date_parts = item.get("published", {}).get("date-parts", [[]])[0]
                 year = date_parts[0] if date_parts else "Unknown"
 
                 results.append(
                     f"Title: {title}\n"
-                    f"Authors: {', '.join(authors)}\n"
+                    f"Authors: {', '.join(authors) or 'Not listed'}\n"
                     f"Journal: {journal}\n"
                     f"Year: {year}\n"
                     f"DOI: {item.get('DOI', 'Not available')}\n"
@@ -113,7 +148,7 @@ class AcademicSearchTool(BaseTool):
 
             return "\n\n".join(results) or "No academic records found."
 
-        except Exception as error:
+        except requests.RequestException as error:
             return f"Academic search error: {error}"
 
 
@@ -123,45 +158,38 @@ class AcademicSearchTool(BaseTool):
 
 class DataAnalysisInput(BaseModel):
     numbers: str = Field(
-        description="Comma-separated numerical values"
+        ..., description="Comma-separated numerical values, for example 10,20,30,40."
     )
 
 
 class DataAnalysisTool(BaseTool):
     name: str = "Descriptive Data Analysis"
-    description: str = "Calculates descriptive statistics."
+    description: str = (
+        "Calculates count, total, mean, median, minimum, maximum and "
+        "standard deviation from a list of numerical values."
+    )
     args_schema: Type[BaseModel] = DataAnalysisInput
 
     def _run(self, numbers: str) -> str:
         try:
-            values = [
-                float(x.strip())
-                for x in numbers.split(",")
-                if x.strip()
-            ]
-
+            values = [float(v.strip()) for v in numbers.split(",") if v.strip()]
             if not values:
-                return "No numerical values provided."
+                return "No numerical values were provided."
 
             result = (
-                f"Count: {len(values)}\n"
+                f"Number of observations: {len(values)}\n"
                 f"Total: {sum(values):,.2f}\n"
                 f"Mean: {statistics.mean(values):,.2f}\n"
                 f"Median: {statistics.median(values):,.2f}\n"
                 f"Minimum: {min(values):,.2f}\n"
                 f"Maximum: {max(values):,.2f}\n"
             )
-
             if len(values) > 1:
-                result += (
-                    f"Standard deviation: "
-                    f"{statistics.stdev(values):,.2f}"
-                )
-
+                result += f"Standard deviation (sample): {statistics.stdev(values):,.2f}\n"
             return result
 
         except ValueError:
-            return "Please provide valid comma-separated numbers."
+            return "Error: Please provide valid comma-separated numbers."
 
 
 # =====================================================
@@ -169,32 +197,34 @@ class DataAnalysisTool(BaseTool):
 # =====================================================
 
 class PlanningInput(BaseModel):
-    topic: str = Field(description="Research topic")
+    topic: str = Field(..., description="The research topic.")
 
 
 class ResearchPlanningTool(BaseTool):
     name: str = "Research Planning Tool"
-    description: str = "Develops a preliminary research checklist."
+    description: str = (
+        "Creates a preliminary checklist of research dimensions for a topic."
+    )
     args_schema: Type[BaseModel] = PlanningInput
 
     def _run(self, topic: str) -> str:
         return f"""
-Research topic: {topic}
+Prepare a research plan for: {topic}
 
-Research dimensions:
-
+Consider these research dimensions:
 1. Background and introduction
-2. Research problem and objectives
-3. Historical development
-4. Theoretical framework
-5. Government policies and institutional context
-6. International experiences
-7. Academic literature
-8. Available statistics
-9. Challenges and evidence gaps
-10. Policy recommendations
+2. Definition and scope of the problem
+3. Historical development and current situation
+4. Key concepts and theoretical framework
+5. Relevant government policies and institutional context
+6. International evidence and comparative experiences
+7. Academic literature and previous research
+8. Available statistics and quantitative evidence
+9. Challenges, gaps and limitations
+10. Policy options and recommendations
 
-Use credible sources and distinguish facts from assumptions.
+Use credible sources, record source URLs, distinguish facts from
+assumptions, and identify evidence gaps.
 """
 
 
@@ -203,34 +233,26 @@ Use credible sources and distinguish facts from assumptions.
 # =====================================================
 
 class ReportQualityInput(BaseModel):
-    report: str = Field(description="Draft research report")
+    report: str = Field(..., description="The draft research report.")
 
 
 class ReportQualityTool(BaseTool):
     name: str = "Report Quality Checker"
-    description: str = "Checks the structure of a research report."
+    description: str = (
+        "Checks a research report for essential sections and basic structure."
+    )
     args_schema: Type[BaseModel] = ReportQualityInput
 
     def _run(self, report: str) -> str:
-        required_sections = [
-            "introduction",
-            "methodology",
-            "findings",
-            "recommendations",
-            "references"
-        ]
-
-        missing = [
-            section for section in required_sections
-            if section not in report.lower()
-        ]
+        required = ["introduction", "methodology", "findings", "recommendations", "references"]
+        missing = [s for s in required if s not in report.lower()]
 
         if missing:
-            return "Please review missing sections: " + ", ".join(missing)
+            return "Quality check: please add or review these sections: " + ", ".join(missing)
 
         return (
-            "Basic structural check passed. "
-            "This does not verify factual accuracy or references."
+            "Basic structural check passed. This does not verify factual "
+            "accuracy, citation validity or the quality of the evidence."
         )
 
 
@@ -238,255 +260,218 @@ class ReportQualityTool(BaseTool):
 # 6. THE SIX AGENTS
 # =====================================================
 
-def create_research_director(llm, planning_tool):
-    return Agent(
+def create_agents(fast_llm, smart_llm):
+    """Fast model for research steps, stronger model for review and writing."""
+
+    web_tool = WebSearchTool()
+    academic_tool = AcademicSearchTool()
+
+    director = Agent(
         role="Research Director",
         goal=(
-            "Develop a clear research plan, coordinate the research "
-            "process and ensure that all agents work towards the "
-            "same research objectives."
+            "Develop a clear research plan and make sure every agent works "
+            "towards the same research objectives."
         ),
         backstory=(
-            "You are an experienced research director with expertise "
-            "in economics, public policy, academic research and "
-            "multidisciplinary research management."
+            "You are an experienced research director with expertise in economics, "
+            "public policy, academic research and multidisciplinary research management."
         ),
-        tools=[planning_tool], llm=llm, verbose=True, allow_delegation=False
+        tools=[ResearchPlanningTool()],
+        llm=fast_llm, verbose=False, allow_delegation=False, max_iter=5,
     )
 
-
-def create_web_researcher(llm, web_tool):
-    return Agent(
+    web_researcher = Agent(
         role="Web Research Specialist",
         goal=(
-            "Find credible and current information from government "
-            "websites, institutions and research organisations."
+            "Find credible and current information from government websites, "
+            "international institutions and research organisations."
         ),
         backstory=(
-            "You are a professional web researcher. You collect evidence, "
-            "verify source URLs and identify relevant publications."
+            "You are a professional web researcher. You collect evidence, record "
+            "exact source URLs and never invent sources."
         ),
-        tools=[web_tool], llm=llm, verbose=False, allow_delegation=False
+        tools=[web_tool],
+        llm=fast_llm, verbose=False, allow_delegation=False, max_iter=6,
     )
 
-
-def create_academic_researcher(llm, academic_tool):
-    return Agent(
+    academic_researcher = Agent(
         role="Academic Research Specialist",
         goal=(
-            "Identify relevant academic publications, theories, "
-            "empirical findings and research gaps."
+            "Identify relevant academic publications, theories, empirical "
+            "findings and research gaps."
         ),
         backstory=(
-            "You are an academic researcher experienced in literature "
-            "reviews and scholarly publications. You provide DOI references "
-            "and disclose when full text is unavailable."
+            "You are an academic researcher experienced in literature reviews. "
+            "You provide DOI references and say clearly when only metadata is available."
         ),
-        tools=[academic_tool], llm=llm, verbose=False, allow_delegation=False
+        tools=[academic_tool],
+        llm=fast_llm, verbose=False, allow_delegation=False, max_iter=6,
     )
 
-
-def create_data_analyst(llm, data_tool):
-    return Agent(
+    data_analyst = Agent(
         role="Data and Economic Analyst",
         goal=(
-            "Analyse numerical evidence, identify trends and provide "
-            "statistical and economic interpretations."
+            "Analyse numerical evidence, identify trends and give statistical "
+            "and economic interpretations."
         ),
         backstory=(
-            "You are an experienced economist and data analyst. You use "
-            "actual available data and never invent observations or "
-            "statistical findings."
+            "You are an experienced economist and data analyst. You use only "
+            "data actually found by the team and never invent figures."
         ),
-        tools=[data_tool], llm=llm, verbose=False, allow_delegation=False
+        tools=[DataAnalysisTool()],
+        llm=fast_llm, verbose=False, allow_delegation=False, max_iter=5,
     )
 
-
-def create_critical_reviewer(llm, web_tool, academic_tool):
-    return Agent(
+    critical_reviewer = Agent(
         role="Critical Research Reviewer",
         goal=(
-            "Evaluate the quality of research findings, identify "
-            "unsupported claims and check references."
+            "Evaluate the quality of the findings, identify unsupported claims "
+            "and check references."
         ),
         backstory=(
-            "You are an independent research reviewer. You challenge "
-            "assumptions, identify contradictory evidence and highlight "
-            "research limitations."
+            "You are an independent research reviewer. You challenge assumptions, "
+            "find contradictory evidence and highlight limitations."
         ),
-        tools=[web_tool, academic_tool], llm=llm, verbose=False, allow_delegation=False
+        tools=[web_tool, academic_tool],
+        llm=smart_llm, verbose=False, allow_delegation=False, max_iter=5,
     )
 
-
-def create_report_writer(llm, quality_tool):
-    return Agent(
+    report_writer = Agent(
         role="Professional Research Report Writer",
         goal=(
-            "Prepare a comprehensive, evidence-based research report "
-            "using the findings of all agents."
+            "Prepare a comprehensive, evidence-based research report using the "
+            "findings of all agents."
         ),
         backstory=(
-            "You are a professional policy and research report writer. "
-            "You prepare structured reports with executive summaries, "
-            "findings, conclusions and practical recommendations. "
-            "You never fabricate references or data."
+            "You are a professional policy and research report writer. You write "
+            "clear, well-structured reports and never fabricate references or data."
         ),
-        tools=[quality_tool], llm=llm, verbose=False, allow_delegation=False
+        tools=[ReportQualityTool()],
+        llm=smart_llm, verbose=False, allow_delegation=False, max_iter=5,
     )
+
+    return director, web_researcher, academic_researcher, data_analyst, critical_reviewer, report_writer
 
 
 # =====================================================
 # 7. BUILD THE RESEARCH CREW
+# Inputs used in tasks: topic, depth, report_length,
+# audience, region, citation_style
 # =====================================================
 
-def build_research_crew(llm):
+def build_research_crew(fast_llm, smart_llm,
+                        task_callback: Optional[Callable] = None,
+                        max_rpm: int = 20):
 
-    # Create tools
-    web_tool = WebSearchTool()
-    academic_tool = AcademicSearchTool()
-    data_tool = DataAnalysisTool()
-    planning_tool = ResearchPlanningTool()
-    quality_tool = ReportQualityTool()
+    (director, web_researcher, academic_researcher,
+     data_analyst, critical_reviewer, report_writer) = create_agents(fast_llm, smart_llm)
 
-    # Create agents
-    director = create_research_director(llm, planning_tool)
-
-    web_researcher = create_web_researcher(
-        llm, web_tool
-    )
-
-    academic_researcher = create_academic_researcher(
-        llm, academic_tool
-    )
-
-    data_analyst = create_data_analyst(
-        llm, data_tool
-    )
-
-    critical_reviewer = create_critical_reviewer(
-        llm, web_tool, academic_tool
-    )
-
-    report_writer = create_report_writer(
-        llm, quality_tool
-    )
-
-    # Task 1: Research planning
     planning_task = Task(
         description="""
-        Develop a research plan for {topic}.
-        Use the planning tool.
-        Consider the requested research depth: {depth}.
-        Identify research questions and evidence requirements.
+        Develop a research plan for the topic: {topic}
+        Research depth: {depth}
+        Geographic focus: {region}
+        Target audience: {audience}
+
+        Use the planning tool. Identify 4-6 key research questions and the
+        evidence needed to answer them. Do not present assumptions as facts.
         """,
-        expected_output="A structured research plan.",
-        agent=director
+        expected_output="A structured research plan with key questions and evidence needs.",
+        agent=director,
     )
 
-    # Task 2: Web research
     web_task = Task(
         description="""
-        Research {topic} using credible websites,
-        government reports, policy documents and statistics.
-        Provide findings and source URLs.
+        Research the topic: {topic}, with a focus on {region}.
+
+        Follow the research plan. Search for recent government reports, policy
+        documents, statistics from official bodies and credible institutions.
+        For every finding, give the source title and its exact URL.
+        Clearly mark any information that could not be verified.
         """,
-        expected_output="A web research brief with source URLs.",
+        expected_output="A web research brief with findings, numbers and exact source URLs.",
         agent=web_researcher,
-        context=[planning_task]
+        context=[planning_task],
+        async_execution=True,
     )
 
-    # Task 3: Academic research
     academic_task = Task(
         description="""
-        Find academic literature relevant to {topic}.
-        Identify publications, authors, journals, years and DOI links.
+        Find academic literature relevant to: {topic} (focus: {region}).
+
+        List publications with authors, journal, year and DOI link.
         Do not claim to have read full papers when only metadata is available.
         """,
-        expected_output="An academic literature review brief.",
+        expected_output="An academic literature brief with full citation details and DOIs.",
         agent=academic_researcher,
-        context=[planning_task]
+        context=[planning_task],
+        async_execution=True,
     )
 
-    # Task 4: Data analysis
     data_task = Task(
         description="""
-        Examine numerical evidence from the research.
-        Use the data analysis tool when actual numerical observations
-        are available. Do not invent or fabricate data.
-        Explain any data limitations.
+        Examine the numerical evidence found by the web and academic researchers
+        on {topic}. Use the data analysis tool only when real numerical
+        observations are available. Never invent or estimate missing data.
+        Present key figures in a Markdown table where possible, with sources,
+        and explain the data limitations.
         """,
-        expected_output="A data analysis note.",
+        expected_output="A data analysis note with a table of key figures and their sources.",
         agent=data_analyst,
-        context=[web_task, academic_task]
+        context=[web_task, academic_task],
     )
 
-    # Task 5: Critical review
     review_task = Task(
         description="""
-        Critically review the research findings on {topic}.
-        Identify unsupported claims, inconsistencies, evidence gaps
-        and limitations. Verify important claims where possible.
+        Critically review all findings on {topic}.
+        Identify unsupported claims, inconsistencies, weak sources, evidence
+        gaps and limitations. Verify the most important claims where possible.
         """,
-        expected_output="A critical review of the evidence.",
+        expected_output="A critical review listing strengths, weaknesses and gaps in the evidence.",
         agent=critical_reviewer,
-        context=[web_task, academic_task, data_task]
+        context=[web_task, academic_task, data_task],
     )
 
-    # Task 6: Final report
     writing_task = Task(
         description="""
-        Prepare a complete research report on {topic}.
+        Write a complete, professional research report on: {topic}
 
         Research depth: {depth}
         Report length: {report_length}
+        Target audience: {audience}
+        Geographic focus: {region}
+        Citation style: {citation_style}
 
-        Include:
-        1. Title
-        2. Executive summary
-        3. Introduction and background
-        4. Research objectives and scope
-        5. Methodology
-        6. Literature review
-        7. Findings and analysis
-        8. Critical discussion
-        9. Conclusions
-        10. Recommendations
-        11. References
+        Use this structure with Markdown headings (## for main sections):
+        # Title
+        ## Executive Summary
+        ## Introduction and Background
+        ## Research Objectives and Scope
+        ## Methodology
+        ## Literature Review
+        ## Findings and Analysis (include a Markdown table of key figures if data exists)
+        ## Critical Discussion
+        ## Conclusions
+        ## Recommendations
+        ## References (in {citation_style} style, with URLs or DOIs)
 
-        Do not invent statistics, citations or references.
-        Use the report quality checker before finalising.
+        Write in a tone suitable for {audience}.
+        Use only sources found by the team. Do not invent statistics, citations
+        or references. Use the report quality checker before finalising.
+        Return only the report in Markdown.
         """,
-        expected_output="A complete research report in Markdown.",
+        expected_output="A complete, well-formatted research report in Markdown.",
         agent=report_writer,
-        context=[
-            planning_task,
-            web_task,
-            academic_task,
-            data_task,
-            review_task
-        ]
+        context=[planning_task, web_task, academic_task, data_task, review_task],
     )
 
-    # Assemble the crew
-    research_crew = Crew(
-        agents=[
-            director,
-            web_researcher,
-            academic_researcher,
-            data_analyst,
-            critical_reviewer,
-            report_writer
-        ],
-        tasks=[
-            planning_task,
-            web_task,
-            academic_task,
-            data_task,
-            review_task,
-            writing_task
-        ],
+    return Crew(
+        agents=[director, web_researcher, academic_researcher,
+                data_analyst, critical_reviewer, report_writer],
+        tasks=[planning_task, web_task, academic_task,
+               data_task, review_task, writing_task],
         process=Process.sequential,
-        verbose=True
+        verbose=False,
+        max_rpm=max_rpm,
+        task_callback=task_callback,
     )
-
-    return research_crew
