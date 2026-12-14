@@ -29,7 +29,8 @@ from research_components import AGENT_PIPELINE, build_research_crew
 FAST_MODEL = "openai/gpt-oss-20b"    # planning, web, academic, data
 SMART_MODEL = "openai/gpt-oss-120b"  # critical review, final report
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-MAX_REQUESTS_PER_MINUTE = 20              # protects against Groq rate limits
+MAX_REQUESTS_PER_MINUTE = 10              # protects against Groq rate limits
+MAX_RETRIES = 6                           # waits and retries when Groq says "slow down"
 
 EXAMPLE_TOPICS = [
     "Impact of artificial intelligence on employment in Pakistan",
@@ -170,9 +171,15 @@ def extract_sources(texts):
 
 def friendly_error(error):
     message = str(error).lower()
+    if "per day" in message or "(tpd)" in message or "(rpd)" in message:
+        return ("Today's free Groq limit has been used up. It resets within 24 hours. "
+                "To keep working now, upgrade your Groq plan or use another Groq account's API key.")
+    if "request too large" in message or "413" in message:
+        return ("This request was too large for the Groq free plan (8,000 tokens per minute). "
+                "Please choose a shorter report length or 'Basic' depth and try again.")
     if "rate limit" in message or "rate_limit" in message or "429" in message:
-        return ("The AI service is busy (Groq rate limit reached). "
-                "Please wait a minute and try again, or choose 'Basic' depth.")
+        return ("The AI service is still busy after several automatic retries "
+                "(Groq per-minute limit). Please wait 1-2 minutes and try again.")
     if "api key" in message or "authentication" in message or "401" in message:
         return "An API key is invalid. Please check GROQ_API_KEY and TAVILY_API_KEY in Secrets."
     if "timeout" in message or "timed out" in message:
@@ -192,6 +199,8 @@ def make_llm(model, api_key, timeout=180):
         api_key=api_key,
         temperature=0.3,
         timeout=timeout,
+        max_retries=MAX_RETRIES,     # waits for Groq's "retry-after" time
+        reasoning_effort="low",      # gpt-oss models: less hidden thinking, fewer tokens
     )
 
 
@@ -319,9 +328,9 @@ with st.sidebar:
     depth = st.select_slider("Research depth", ["Basic", "Intermediate", "Advanced"],
                              value="Intermediate")
     report_length = st.selectbox("Report length", [
-        "Short (1,000–1,500 words)",
-        "Medium (2,000–3,000 words)",
-        "Detailed (4,000–5,000 words)",
+        "Short (800–1,200 words)",
+        "Medium (1,500–2,000 words)",
+        "Detailed (2,000–2,500 words)",
     ])
     audience = st.selectbox("Target audience", [
         "Policy makers and government officials",
