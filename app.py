@@ -18,7 +18,7 @@ import streamlit as st
 from crewai import LLM
 
 from exporters import markdown_to_docx, markdown_to_pdf
-from research_components import AGENT_PIPELINE, build_research_crew
+from research_components import AGENT_PIPELINE, build_research_crew, gather_evidence
 
 
 # =====================================================
@@ -26,11 +26,12 @@ from research_components import AGENT_PIPELINE, build_research_crew
 # =====================================================
 
 # Groq model names (exactly as shown on console.groq.com/docs/models)
-FAST_MODEL = "openai/gpt-oss-20b"    # planning, web, academic, data
-SMART_MODEL = "openai/gpt-oss-120b"  # critical review, final report
+# Agents alternate between these two models. Each model has its own
+# per-minute limit on Groq, so alternating means less waiting.
+MODEL_A = "openai/gpt-oss-20b"   # director, academic, reviewer
+MODEL_B = "openai/gpt-oss-120b"  # web, data, report writer
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-MAX_REQUESTS_PER_MINUTE = 10              # protects against Groq rate limits
-MAX_RETRIES = 6                           # waits and retries when Groq says "slow down"
+MAX_RETRIES = 4                     # waits and retries when Groq says "slow down"
 
 EXAMPLE_TOPICS = [
     "Impact of artificial intelligence on employment in Pakistan",
@@ -206,22 +207,24 @@ def make_llm(model, api_key, timeout=180):
 
 def run_research(inputs, groq_key, cards_placeholder, timer_placeholder):
     """Run the crew in a background thread and update the agent cards live."""
-    shared = {"done_roles": [], "outputs": [], "result": None, "error": None}
+    shared = {"done_roles": [], "outputs": [], "result": None, "error": None,
+              "phase": "Starting…"}
 
     def on_task_done(task_output):
         role = (getattr(task_output, "agent", "") or "").strip()
         shared["done_roles"].append(role)
         shared["outputs"].append({"role": role, "text": getattr(task_output, "raw", str(task_output))})
 
-    fast_llm = make_llm(FAST_MODEL, groq_key, timeout=180)
-    smart_llm = make_llm(SMART_MODEL, groq_key, timeout=240)
-    crew = build_research_crew(fast_llm, smart_llm,
-                               task_callback=on_task_done,
-                               max_rpm=MAX_REQUESTS_PER_MINUTE)
+    model_a = make_llm(MODEL_A, groq_key, timeout=90)
+    model_b = make_llm(MODEL_B, groq_key, timeout=120)
+    crew = build_research_crew(model_a, model_b, task_callback=on_task_done)
 
     def worker():
         try:
-            shared["result"] = crew.kickoff(inputs=inputs)
+            shared["phase"] = "Searching the web and academic journals…"
+            evidence = gather_evidence(inputs["topic"], inputs["region"])
+            shared["phase"] = "Agents are working…"
+            shared["result"] = crew.kickoff(inputs={**inputs, **evidence})
         except Exception as error:  # noqa: BLE001
             shared["error"] = error
 
@@ -235,7 +238,8 @@ def run_research(inputs, groq_key, cards_placeholder, timer_placeholder):
         done = len(shared["done_roles"])
         timer_placeholder.progress(
             min(done / len(AGENT_PIPELINE), 0.99),
-            text=f"⏱️ {elapsed // 60}m {elapsed % 60:02d}s elapsed · {done} of {len(AGENT_PIPELINE)} agents finished",
+            text=(f"⏱️ {elapsed // 60}m {elapsed % 60:02d}s · {shared['phase']} "
+                  f"· {done} of {len(AGENT_PIPELINE)} agents finished"),
         )
         time.sleep(1)
 
