@@ -2,7 +2,7 @@
 AI Research Team - tools, agents, tasks and crew.
 
 Six CrewAI agents plan, research, analyse, review and write a report.
-The Web and Academic researchers run in parallel to save time.
+Outputs are kept short so each request fits Groq free-tier limits.
 """
 
 import os
@@ -19,6 +19,8 @@ from crewai.tools import BaseTool
 # AGENT PIPELINE (used by the app to show live progress)
 # "role" must match the Agent role below exactly.
 # "after" lists the agents that must finish first.
+# Agents run one after another to stay within Groq's free-tier
+# limit of tokens per minute.
 # =====================================================
 
 AGENT_PIPELINE = [
@@ -27,7 +29,7 @@ AGENT_PIPELINE = [
     {"key": "web", "icon": "🌐", "name": "Web Researcher",
      "role": "Web Research Specialist", "after": ["director"]},
     {"key": "academic", "icon": "🎓", "name": "Academic Researcher",
-     "role": "Academic Research Specialist", "after": ["director"]},
+     "role": "Academic Research Specialist", "after": ["web"]},
     {"key": "data", "icon": "📊", "name": "Data Analyst",
      "role": "Data and Economic Analyst", "after": ["web", "academic"]},
     {"key": "reviewer", "icon": "🔍", "name": "Critical Reviewer",
@@ -65,7 +67,7 @@ class WebSearchTool(BaseTool):
                     "api_key": api_key,
                     "query": query,
                     "search_depth": "advanced",
-                    "max_results": 6,
+                    "max_results": 4,
                     "include_answer": True,
                 },
                 timeout=45,
@@ -78,7 +80,7 @@ class WebSearchTool(BaseTool):
                 output.append("SEARCH SUMMARY:\n" + data["answer"])
 
             for item in data.get("results", []):
-                content = (item.get("content") or "")[:1200]
+                content = (item.get("content") or "")[:500]
                 output.append(
                     f"Title: {item.get('title', 'N/A')}\n"
                     f"URL: {item.get('url', 'N/A')}\n"
@@ -113,7 +115,7 @@ class AcademicSearchTool(BaseTool):
                 "https://api.crossref.org/works",
                 params={
                     "query": query,
-                    "rows": 8,
+                    "rows": 5,
                     "select": "title,author,published,container-title,DOI,URL,type",
                 },
                 timeout=45,
@@ -291,7 +293,7 @@ def create_agents(fast_llm, smart_llm):
             "exact source URLs and never invent sources."
         ),
         tools=[web_tool],
-        llm=fast_llm, verbose=False, allow_delegation=False, max_iter=6,
+        llm=fast_llm, verbose=False, allow_delegation=False, max_iter=4,
     )
 
     academic_researcher = Agent(
@@ -305,7 +307,7 @@ def create_agents(fast_llm, smart_llm):
             "You provide DOI references and say clearly when only metadata is available."
         ),
         tools=[academic_tool],
-        llm=fast_llm, verbose=False, allow_delegation=False, max_iter=6,
+        llm=fast_llm, verbose=False, allow_delegation=False, max_iter=4,
     )
 
     data_analyst = Agent(
@@ -333,7 +335,7 @@ def create_agents(fast_llm, smart_llm):
             "find contradictory evidence and highlight limitations."
         ),
         tools=[web_tool, academic_tool],
-        llm=smart_llm, verbose=False, allow_delegation=False, max_iter=5,
+        llm=smart_llm, verbose=False, allow_delegation=False, max_iter=3,
     )
 
     report_writer = Agent(
@@ -346,8 +348,8 @@ def create_agents(fast_llm, smart_llm):
             "You are a professional policy and research report writer. You write "
             "clear, well-structured reports and never fabricate references or data."
         ),
-        tools=[ReportQualityTool()],
-        llm=smart_llm, verbose=False, allow_delegation=False, max_iter=5,
+        tools=[],
+        llm=smart_llm, verbose=False, allow_delegation=False, max_iter=3,
     )
 
     return director, web_researcher, academic_researcher, data_analyst, critical_reviewer, report_writer
@@ -361,7 +363,7 @@ def create_agents(fast_llm, smart_llm):
 
 def build_research_crew(fast_llm, smart_llm,
                         task_callback: Optional[Callable] = None,
-                        max_rpm: int = 20):
+                        max_rpm: int = 10):
 
     (director, web_researcher, academic_researcher,
      data_analyst, critical_reviewer, report_writer) = create_agents(fast_llm, smart_llm)
@@ -376,7 +378,7 @@ def build_research_crew(fast_llm, smart_llm,
         Use the planning tool. Identify 4-6 key research questions and the
         evidence needed to answer them. Do not present assumptions as facts.
         """,
-        expected_output="A structured research plan with key questions and evidence needs.",
+        expected_output="A concise research plan (maximum 250 words) with key questions and evidence needs.",
         agent=director,
     )
 
@@ -389,10 +391,9 @@ def build_research_crew(fast_llm, smart_llm,
         For every finding, give the source title and its exact URL.
         Clearly mark any information that could not be verified.
         """,
-        expected_output="A web research brief with findings, numbers and exact source URLs.",
+        expected_output="A web research brief (maximum 350 words) with key findings, numbers and exact source URLs.",
         agent=web_researcher,
         context=[planning_task],
-        async_execution=True,
     )
 
     academic_task = Task(
@@ -402,10 +403,9 @@ def build_research_crew(fast_llm, smart_llm,
         List publications with authors, journal, year and DOI link.
         Do not claim to have read full papers when only metadata is available.
         """,
-        expected_output="An academic literature brief with full citation details and DOIs.",
+        expected_output="An academic literature brief (maximum 350 words) listing up to 6 publications with citation details and DOIs.",
         agent=academic_researcher,
         context=[planning_task],
-        async_execution=True,
     )
 
     data_task = Task(
@@ -416,7 +416,7 @@ def build_research_crew(fast_llm, smart_llm,
         Present key figures in a Markdown table where possible, with sources,
         and explain the data limitations.
         """,
-        expected_output="A data analysis note with a table of key figures and their sources.",
+        expected_output="A data analysis note (maximum 300 words) with a table of key figures and their sources.",
         agent=data_analyst,
         context=[web_task, academic_task],
     )
@@ -427,7 +427,7 @@ def build_research_crew(fast_llm, smart_llm,
         Identify unsupported claims, inconsistencies, weak sources, evidence
         gaps and limitations. Verify the most important claims where possible.
         """,
-        expected_output="A critical review listing strengths, weaknesses and gaps in the evidence.",
+        expected_output="A critical review (maximum 300 words) listing strengths, weaknesses and gaps in the evidence.",
         agent=critical_reviewer,
         context=[web_task, academic_task, data_task],
     )
@@ -457,7 +457,7 @@ def build_research_crew(fast_llm, smart_llm,
 
         Write in a tone suitable for {audience}.
         Use only sources found by the team. Do not invent statistics, citations
-        or references. Use the report quality checker before finalising.
+        or references. Stay within the requested report length.
         Return only the report in Markdown.
         """,
         expected_output="A complete, well-formatted research report in Markdown.",
