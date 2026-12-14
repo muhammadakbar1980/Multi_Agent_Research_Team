@@ -2,11 +2,14 @@
 AI Research Team - tools, agents, tasks and crew.
 
 Six CrewAI agents plan, research, analyse, review and write a report.
-Outputs are kept short so each request fits Groq free-tier limits.
+For speed, web and journal searches run first in plain Python (in parallel,
+no AI tokens). Each agent then makes a single AI call using that evidence.
 """
 
 import os
+import re
 import statistics
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional, Type
 
 import requests
@@ -19,8 +22,8 @@ from crewai.tools import BaseTool
 # AGENT PIPELINE (used by the app to show live progress)
 # "role" must match the Agent role below exactly.
 # "after" lists the agents that must finish first.
-# Agents run one after another to stay within Groq's free-tier
-# limit of tokens per minute.
+# Agents run one after another; consecutive agents use different
+# Groq models so each model's per-minute limit is shared less.
 # =====================================================
 
 AGENT_PIPELINE = [
@@ -259,175 +262,171 @@ class ReportQualityTool(BaseTool):
 
 
 # =====================================================
-# 6. THE SIX AGENTS
+# 6. GATHER EVIDENCE (fast, no AI calls)
 # =====================================================
 
-def create_agents(fast_llm, smart_llm):
-    """Fast model for research steps, stronger model for review and writing."""
+def _clean_for_prompt(text: str, limit: int) -> str:
+    """Remove curly braces (they break CrewAI templates) and cut length."""
+    text = text.replace("{", "(").replace("}", ")")
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text[:limit]
 
-    web_tool = WebSearchTool()
-    academic_tool = AcademicSearchTool()
 
-    director = Agent(
-        role="Research Director",
-        goal=(
-            "Develop a clear research plan and make sure every agent works "
-            "towards the same research objectives."
-        ),
-        backstory=(
-            "You are an experienced research director with expertise in economics, "
-            "public policy, academic research and multidisciplinary research management."
-        ),
-        tools=[ResearchPlanningTool()],
-        llm=fast_llm, verbose=False, allow_delegation=False, max_iter=5,
+def gather_evidence(topic: str, region: str) -> dict:
+    """Run web and academic searches at the same time."""
+    web = WebSearchTool()
+    academic = AcademicSearchTool()
+
+    jobs = {
+        "web_main": (web._run, f"{topic} {region}"),
+        "web_data": (web._run, f"{topic} {region} statistics official report data"),
+        "academic": (academic._run, topic),
+    }
+
+    results = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = {name: pool.submit(func, arg) for name, (func, arg) in jobs.items()}
+        for name, future in futures.items():
+            try:
+                results[name] = future.result(timeout=60)
+            except Exception as error:  # noqa: BLE001
+                results[name] = f"Search failed: {error}"
+
+    web_text = results["web_main"] + "\n\n" + results["web_data"]
+    return {
+        "web_evidence": _clean_for_prompt(web_text, 6000),
+        "academic_evidence": _clean_for_prompt(results["academic"], 3000),
+    }
+
+
+# =====================================================
+# 7. THE SIX AGENTS (one AI call each, no tools)
+# =====================================================
+
+def create_agents(model_a, model_b):
+    """Alternate two models so neither hits its per-minute limit as quickly."""
+
+    def make(role, goal, backstory, llm):
+        return Agent(role=role, goal=goal, backstory=backstory, llm=llm,
+                     tools=[], verbose=False, allow_delegation=False, max_iter=2)
+
+    director = make(
+        "Research Director",
+        "Develop a clear, focused research plan for the team.",
+        "You are an experienced research director in economics, public policy "
+        "and multidisciplinary research management.",
+        model_a,
     )
-
-    web_researcher = Agent(
-        role="Web Research Specialist",
-        goal=(
-            "Find credible and current information from government websites, "
-            "international institutions and research organisations."
-        ),
-        backstory=(
-            "You are a professional web researcher. You collect evidence, record "
-            "exact source URLs and never invent sources."
-        ),
-        tools=[web_tool],
-        llm=fast_llm, verbose=False, allow_delegation=False, max_iter=4,
+    web_researcher = make(
+        "Web Research Specialist",
+        "Extract credible, current findings from web search results.",
+        "You are a professional web researcher. You report findings with their "
+        "exact source URLs and never invent sources.",
+        model_b,
     )
-
-    academic_researcher = Agent(
-        role="Academic Research Specialist",
-        goal=(
-            "Identify relevant academic publications, theories, empirical "
-            "findings and research gaps."
-        ),
-        backstory=(
-            "You are an academic researcher experienced in literature reviews. "
-            "You provide DOI references and say clearly when only metadata is available."
-        ),
-        tools=[academic_tool],
-        llm=fast_llm, verbose=False, allow_delegation=False, max_iter=4,
+    academic_researcher = make(
+        "Academic Research Specialist",
+        "Summarise relevant academic publications and research gaps.",
+        "You are an academic researcher. You give DOI references and say clearly "
+        "when only metadata (not the full paper) is available.",
+        model_a,
     )
-
-    data_analyst = Agent(
-        role="Data and Economic Analyst",
-        goal=(
-            "Analyse numerical evidence, identify trends and give statistical "
-            "and economic interpretations."
-        ),
-        backstory=(
-            "You are an experienced economist and data analyst. You use only "
-            "data actually found by the team and never invent figures."
-        ),
-        tools=[DataAnalysisTool()],
-        llm=fast_llm, verbose=False, allow_delegation=False, max_iter=5,
+    data_analyst = make(
+        "Data and Economic Analyst",
+        "Identify and interpret the key numbers in the evidence.",
+        "You are an experienced economist. You use only figures actually found "
+        "in the evidence and never invent data.",
+        model_b,
     )
-
-    critical_reviewer = Agent(
-        role="Critical Research Reviewer",
-        goal=(
-            "Evaluate the quality of the findings, identify unsupported claims "
-            "and check references."
-        ),
-        backstory=(
-            "You are an independent research reviewer. You challenge assumptions, "
-            "find contradictory evidence and highlight limitations."
-        ),
-        tools=[web_tool, academic_tool],
-        llm=smart_llm, verbose=False, allow_delegation=False, max_iter=3,
+    critical_reviewer = make(
+        "Critical Research Reviewer",
+        "Find unsupported claims, weak sources and evidence gaps.",
+        "You are an independent research reviewer who challenges assumptions.",
+        model_a,
     )
-
-    report_writer = Agent(
-        role="Professional Research Report Writer",
-        goal=(
-            "Prepare a comprehensive, evidence-based research report using the "
-            "findings of all agents."
-        ),
-        backstory=(
-            "You are a professional policy and research report writer. You write "
-            "clear, well-structured reports and never fabricate references or data."
-        ),
-        tools=[],
-        llm=smart_llm, verbose=False, allow_delegation=False, max_iter=3,
+    report_writer = make(
+        "Professional Research Report Writer",
+        "Write a clear, evidence-based research report from the team's work.",
+        "You are a professional policy and research report writer. You never "
+        "fabricate references or data.",
+        model_b,
     )
-
     return director, web_researcher, academic_researcher, data_analyst, critical_reviewer, report_writer
 
 
 # =====================================================
-# 7. BUILD THE RESEARCH CREW
-# Inputs used in tasks: topic, depth, report_length,
-# audience, region, citation_style
+# 8. BUILD THE RESEARCH CREW
+# Inputs: topic, depth, report_length, audience, region,
+# citation_style, web_evidence, academic_evidence
 # =====================================================
 
-def build_research_crew(fast_llm, smart_llm,
-                        task_callback: Optional[Callable] = None,
-                        max_rpm: int = 10):
+def build_research_crew(model_a, model_b, task_callback: Optional[Callable] = None):
 
     (director, web_researcher, academic_researcher,
-     data_analyst, critical_reviewer, report_writer) = create_agents(fast_llm, smart_llm)
+     data_analyst, critical_reviewer, report_writer) = create_agents(model_a, model_b)
 
     planning_task = Task(
         description="""
-        Develop a research plan for the topic: {topic}
-        Research depth: {depth}
-        Geographic focus: {region}
-        Target audience: {audience}
-
-        Use the planning tool. Identify 4-6 key research questions and the
-        evidence needed to answer them. Do not present assumptions as facts.
+        Create a research plan for the topic: {topic}
+        Depth: {depth}. Geographic focus: {region}. Audience: {audience}.
+        List 4-6 key research questions and the evidence needed for each.
         """,
-        expected_output="A concise research plan (maximum 250 words) with key questions and evidence needs.",
+        expected_output="A concise research plan (maximum 200 words).",
         agent=director,
     )
 
     web_task = Task(
         description="""
-        Research the topic: {topic}, with a focus on {region}.
+        Topic: {topic} (focus: {region})
 
-        Follow the research plan. Search for recent government reports, policy
-        documents, statistics from official bodies and credible institutions.
-        For every finding, give the source title and its exact URL.
-        Clearly mark any information that could not be verified.
+        Below are web search results. Extract the most important, credible
+        findings that answer the research plan. Give each finding with its
+        source title and exact URL. Ignore weak or irrelevant results.
+        If a search failed, say so briefly.
+
+        WEB SEARCH RESULTS:
+        {web_evidence}
         """,
-        expected_output="A web research brief (maximum 350 words) with key findings, numbers and exact source URLs.",
+        expected_output="A web research brief (maximum 350 words) with findings and exact URLs.",
         agent=web_researcher,
         context=[planning_task],
     )
 
     academic_task = Task(
         description="""
-        Find academic literature relevant to: {topic} (focus: {region}).
+        Topic: {topic}
 
-        List publications with authors, journal, year and DOI link.
-        Do not claim to have read full papers when only metadata is available.
+        Below are academic search results from Crossref. Select the most relevant
+        publications (up to 6) and explain briefly what each is likely to cover.
+        Give authors, year, journal and DOI. Do not claim to have read full papers.
+
+        ACADEMIC SEARCH RESULTS:
+        {academic_evidence}
         """,
-        expected_output="An academic literature brief (maximum 350 words) listing up to 6 publications with citation details and DOIs.",
+        expected_output="An academic brief (maximum 300 words) with citation details and DOIs.",
         agent=academic_researcher,
         context=[planning_task],
     )
 
     data_task = Task(
         description="""
-        Examine the numerical evidence found by the web and academic researchers
-        on {topic}. Use the data analysis tool only when real numerical
-        observations are available. Never invent or estimate missing data.
-        Present key figures in a Markdown table where possible, with sources,
-        and explain the data limitations.
+        From the web and academic briefs on {topic}, pick out the key numbers
+        (statistics, percentages, amounts, trends). Present them in a Markdown
+        table with columns: Indicator | Value | Year | Source.
+        Use only figures that appear in the briefs. Note any data limitations.
         """,
-        expected_output="A data analysis note (maximum 300 words) with a table of key figures and their sources.",
+        expected_output="A data note (maximum 250 words) with a Markdown table of key figures.",
         agent=data_analyst,
         context=[web_task, academic_task],
     )
 
     review_task = Task(
         description="""
-        Critically review all findings on {topic}.
-        Identify unsupported claims, inconsistencies, weak sources, evidence
-        gaps and limitations. Verify the most important claims where possible.
+        Critically review the team's findings on {topic}.
+        Identify unsupported claims, weak or outdated sources, contradictions,
+        evidence gaps and limitations. Suggest how the report should handle them.
         """,
-        expected_output="A critical review (maximum 300 words) listing strengths, weaknesses and gaps in the evidence.",
+        expected_output="A critical review (maximum 250 words).",
         agent=critical_reviewer,
         context=[web_task, academic_task, data_task],
     )
@@ -436,33 +435,31 @@ def build_research_crew(fast_llm, smart_llm,
         description="""
         Write a complete, professional research report on: {topic}
 
-        Research depth: {depth}
         Report length: {report_length}
-        Target audience: {audience}
-        Geographic focus: {region}
+        Depth: {depth}. Audience: {audience}. Geographic focus: {region}.
         Citation style: {citation_style}
 
-        Use this structure with Markdown headings (## for main sections):
+        Use Markdown with this structure (## for main sections):
         # Title
         ## Executive Summary
         ## Introduction and Background
         ## Research Objectives and Scope
         ## Methodology
         ## Literature Review
-        ## Findings and Analysis (include a Markdown table of key figures if data exists)
+        ## Findings and Analysis (include the table of key figures if available)
         ## Critical Discussion
         ## Conclusions
         ## Recommendations
         ## References (in {citation_style} style, with URLs or DOIs)
 
-        Write in a tone suitable for {audience}.
-        Use only sources found by the team. Do not invent statistics, citations
-        or references. Stay within the requested report length.
+        Write in a tone suitable for {audience}. Use only the sources and
+        figures found by the team, and follow the reviewer's advice.
+        Do not invent statistics or references. Stay within the requested length.
         Return only the report in Markdown.
         """,
         expected_output="A complete, well-formatted research report in Markdown.",
         agent=report_writer,
-        context=[planning_task, web_task, academic_task, data_task, review_task],
+        context=[web_task, academic_task, data_task, review_task],
     )
 
     return Crew(
@@ -472,6 +469,5 @@ def build_research_crew(fast_llm, smart_llm,
                data_task, review_task, writing_task],
         process=Process.sequential,
         verbose=False,
-        max_rpm=max_rpm,
         task_callback=task_callback,
     )
